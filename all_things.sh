@@ -17,8 +17,39 @@ myip
 # --- 501: Directory Listing ---
 ls
 
-# --- 502: Install Dependencies ---
-sudo apt install geoip-bin -y
+# --- 502: geoip-bin, temporary if missing ---
+GEO_ADDED=""
+geo_cleanup(){
+  [ -n "$GEO_ADDED" ] || return 0
+  local would
+  would=$(apt-get -s purge $GEO_ADDED </dev/null 2>/dev/null | awk '$1=="Purg"||$1=="Remv"{print $2}' | sort)
+  if [ "$would" = "$(printf '%s\n' $GEO_ADDED | sort)" ]; then
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=120 purge -y -q $GEO_ADDED </dev/null \
+      && echo "geoip cleanup: removed $GEO_ADDED" \
+      || echo "geoip cleanup FAILED, remove by hand: apt-get purge $GEO_ADDED"
+  else
+    echo "geoip cleanup SKIPPED, purge would not match what was added. Added: $GEO_ADDED | would remove:" $would
+  fi
+  GEO_ADDED=""
+}
+if command -v geoiplookup >/dev/null 2>&1; then
+  echo "geoip-bin already installed, leaving it as is"
+else
+  GEO_PLAN=$(apt-get -s install --no-upgrade geoip-bin </dev/null 2>/dev/null)
+  if printf '%s\n' "$GEO_PLAN" | grep -qE '^(Remv |Inst [^ ]+ \[)'; then
+    echo "geoip-bin not installed: it would upgrade or remove other packages, skipping"
+  else
+    GEO_ADDED=$(printf '%s\n' "$GEO_PLAN" | awk '$1=="Inst"{print $2}' | tr '\n' ' ' | sed 's/ *$//')
+    if [ -n "$GEO_ADDED" ]; then
+      trap geo_cleanup EXIT
+      echo "geoip-bin missing, installing temporarily: $GEO_ADDED"
+      DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=120 install -y -q --no-upgrade geoip-bin </dev/null \
+        || echo "geoip-bin install failed, continuing without it"
+    else
+      echo "geoip-bin cannot be installed from the current package lists, continuing without it"
+    fi
+  fi
+fi
 
 # --- 503 & 504: Traffic Analysis & Stall Check Scripts ---
 curl -sS https://raw.githubusercontent.com/OsamaHilal-CWDO/HealthChecks/Custom-New-Tooling/analyze_cloudways_backend_traffic.py | python3 - --skip-health --progress --days 1
@@ -1119,3 +1150,92 @@ for d in /home/master/applications/*/; do
   awk -v a="$ajax" -v t="$tot" -v app="$app" 'BEGIN{if(t>0 && a/t>0.25) printf "FLAG: %s ajax/wc-ajax is %.0f%% of last %d backend hits\n",app,a*100/t,t}'
 done
 echo "Stack deep checks complete."
+
+# --- 546: Extra resource checks (read-only: no installs, no file writes) ---
+# Optional:  DAY=2026-12-24 SAMPLE=60  set before running
+(
+export LC_ALL=C
+DAY=${DAY:-$(date -u +%F)}; SAMPLE=${SAMPLE:-30}
+APPS=${APPS:-/home/master/applications}; LOGDIR=${LOGDIR:-/var/log}
+LDAY=$(date -u -d "$DAY" +%d/%b/%Y); FDAY=$(date -u -d "$DAY" +%d-%b-%Y); ADAY=$(date -u -d "$DAY" +%Y%m%d)
+CLK=$(getconf CLK_TCK)
+h(){ printf '\n===== %s =====\n' "$*"; }
+
+h "A. RUN-QUEUE WAIT PER PROCESS (${SAMPLE}s sample): on CPU vs waiting for CPU"
+if [ -r /proc/self/schedstat ]; then
+  snap(){ for p in /proc/[0-9]*; do read -r r w _ 2>/dev/null < $p/schedstat && echo "${p#/proc/} $r $w"; done 2>/dev/null; }
+  S1=$(snap); sleep "$SAMPLE"; S2=$(snap)
+  printf '%-8s %9s %9s  %s\n' PID CPU_s WAIT_s COMMAND
+  awk 'NR==FNR{r[$1]=$2;w[$1]=$3;next} ($1 in r){c=($2-r[$1])/1e9; q=($3-w[$1])/1e9; if(c+q>0.5) printf "%s %.2f %.2f\n",$1,c,q}' <(echo "$S1") <(echo "$S2") \
+  | sort -k3 -nr | head -15 | while read -r pid c q; do
+      printf '%-8s %9s %9s  %s\n' "$pid" "$c" "$q" "$(tr '\0' ' ' 2>/dev/null < /proc/$pid/cmdline | cut -c1-80)"
+    done
+  echo "(processes under 0.5s in total are hidden; WAIT_s well above CPU_s means CPU contention)"
+else echo "schedstat not available"; fi
+
+h "B. CPU HISTORY FROM ATOP for $DAY: busiest intervals and who used the CPU"
+F=$(ls $LOGDIR/atop/atop_${ADAY}* 2>/dev/null | head -1)
+if [ -n "$F" ] && command -v atop >/dev/null; then
+  TOP=$(atop -P CPU -r "$F" 2>/dev/null | awk '/^RESET/{r=1;next} /^SEP/{r=0;next} !r && $1=="CPU"{t=0; for(i=9;i<=16;i++)t+=$i; if(t) printf "%s %.1f %.1f %.1f\n",$5,100*($9+$10+$11+$14+$15)/t,100*$13/t,100*$16/t}' | sort -k2 -nr | head -6)
+  echo "time(UTC, interval end)  busy%  iowait%  steal%"; echo "$TOP"
+  atop -P PRC -r "$F" 2>/dev/null | awk -v times="$(echo "$TOP" | awk '{printf "%s ",$1}')" '
+    BEGIN{n=split(times,a," "); for(i=1;i<=n;i++)want[a[i]]=1}
+    $1=="PRC" && ($5 in want) && match($0,/\([^)]*\)/){
+      name=substr($0,RSTART+1,RLENGTH-2); pid=$7; split(substr($0,RSTART+RLENGTH+1),f," ")
+      sec=(f[3]+f[4])/f[2]; if(sec>1) printf "%s %.1f %s %s\n",$5,sec,pid,name }' \
+  | sort -k1,1 -k2,2nr | awk '{if(++c[$1]<=6){if(c[$1]==1)print "-- interval ending " $1 " (CPU seconds, pid, process)"; $1=""; print "  " $0}}'
+else echo "no atop log for $DAY"; fi
+
+h "C. PHP REQUESTS ON $DAY: per hour duration, CPU share, peak concurrency"
+for d in "$APPS"/*/; do
+  app=$(basename "$d")
+  ROWS=$(zcat -f "$d"logs/php-app.access.log* 2>/dev/null | awk -v d="[$LDAY:" 'index($3,d)==1 && $12+0>0 {
+    split(substr($3,14),t,":"); printf "%s %d %.3f %.3f\n", t[1], t[1]*3600+t[2]*60+t[3], $12, $12*($14+$15)/100 }')
+  [ -n "$ROWS" ] || continue
+  echo "--- $app ---"
+  PEAK=$(echo "$ROWS" | awk '{printf "%.3f 1 %s\n%.3f -1 %s\n",$2,$1,$2+$3,$1}' | sort -k1,1n -k2,2n \
+    | awk '{h=sprintf("%02d",int($1/3600)); n+=$2; if(n>m[h])m[h]=n} END{for(h in m)print h,m[h]}')
+  printf '%-5s %6s %7s %7s %7s %5s %5s %9s %6s %5s\n' HOUR REQS p50 p95 MAX ">3s" ">10s" CPU_total CPU% PEAK
+  echo "$ROWS" | sort -k1,1 -k3,3n | awk -v peak="$PEAK" '
+    BEGIN{n=split(peak,l,"\n"); for(i=1;i<=n;i++){split(l[i],x," "); pk[x[1]]=x[2]}}
+    function out(){ if(c) printf "%-5s %6d %7.2f %7.2f %7.2f %5d %5d %9.0f %5.0f%% %5d\n",H,c,v[int((c+1)*0.5)],v[int(c*0.95+0.999)],v[c],s3,s10,cpu,100*cpu/dur,pk[H] }
+    $1!=H{out(); H=$1; c=s3=s10=cpu=dur=0}
+    {v[++c]=$3; dur+=$3; cpu+=$4; if($3>3)s3++; if($3>10)s10++}
+    END{out()}'
+done
+echo "(CPU% = share of request time spent executing; the rest is waiting: CPU queue, DB, disk or external calls)"
+
+h "D. PHP-FPM LIMIT AND KILL EVENTS (all rotated logs)"
+EV=$(zcat -f $LOGDIR/php*-fpm.log* 2>/dev/null | grep -E 'reached pm.max_children|exited on signal|execution timed out|seems busy')
+if [ -n "$EV" ]; then
+  echo "count  date  pool  event"
+  echo "$EV" | awk '{d=substr($1,2); p="-"; if(match($0,/pool [^]]+/))p=substr($0,RSTART+5,RLENGTH-5)
+    e="busy"; if(/max_children/)e="max_children"; else if(/timed out/)e="timeout"; else if(match($0,/signal [0-9]+ \([A-Z]+/))e=substr($0,RSTART,RLENGTH)")"
+    print d" "p" "e}' | sort | uniq -c | sort -k2.8bn,2.11b -k2.4bM,2.6b -k2.1bn,2.2b | tail -30
+  echo "-- events on $DAY --"; echo "$EV" | grep -F "[$FDAY" | sort | tail -20
+else echo "none found"; fi
+
+h "E. TCP ACCEPT QUEUE, RETRANSMITS, CONNTRACK (totals since boot)"
+awk '/^TcpExt:/{if(!n){split($0,k);n=1}else{for(i in k)if(k[i]~/^(ListenOverflows|ListenDrops)$/)print k[i]"="$i}}' /proc/net/netstat
+awk '/^Tcp:/{if(!n){split($0,k);n=1}else{for(i in k){if(k[i]=="OutSegs")o=$i; if(k[i]=="RetransSegs")r=$i}}} END{if(o)printf "retransmit_rate=%.2f%%\n",100*r/o}' /proc/net/snmp
+[ -r /proc/sys/net/netfilter/nf_conntrack_count ] && echo "conntrack=$(cat /proc/sys/net/netfilter/nf_conntrack_count)/$(cat /proc/sys/net/netfilter/nf_conntrack_max)"
+
+h "F. SWAP USE BY PROCESS"
+awk '/^Name:/{n=$2} /^Pid:/{p=$2} /^VmSwap:/{if($2>10240)printf "%.0f %s %s\n",$2/1024,p,n}' /proc/[0-9]*/status 2>/dev/null \
+ | sort -nr | head -10 | awk '{printf "  %5d MB  pid %-8s %s\n",$1,$2,$3}'
+grep -E '^(MemAvailable|SwapTotal|SwapFree)' /proc/meminfo
+
+h "G. DELETED FILES STILL HELD OPEN (over 10 MB)"
+find /proc/[0-9]*/fd -lname '*(deleted)' 2>/dev/null | while read -r l; do
+  t=$(readlink "$l"); case $t in /memfd:*|/dev/*|/SYSV*) continue;; esac
+  s=$(stat -Lc %s "$l" 2>/dev/null); [ "${s:-0}" -gt 10485760 ] && { p=${l#/proc/}; echo "  $((s/1048576)) MB  pid ${p%%/*}  $t"; }
+done | sort -k1 -nr | head -10
+
+h "H. RECENT CHANGES: reboots and package installs or removals"
+uptime -s 2>/dev/null | sed 's/^/booted: /'
+zcat -f $LOGDIR/apt/history.log* 2>/dev/null | awk '/^Start-Date:/{d=$2" "$3} /^Commandline:/{sub(/^Commandline: /,""); print d"  "$0}' | sort | tail -15
+
+h "I. MONITORING SAMPLERS STILL RUNNING OR LEFT ON DISK"
+ps -eo pid,user,lstart,args | grep -E 'atop .*-w|[s]chedstat' | grep -v grep
+ls -ld /home/master/mon_* 2>/dev/null || echo "no /home/master/mon_* folders"
+)
