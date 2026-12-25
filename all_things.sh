@@ -9,7 +9,8 @@ done
 
 # --- 498 & 499: Hostname & IP Checks ---
 hostname
-myip
+curl -s ifconfig.me
+echo
 
 # --- 500: Exit (Bypassed so script continues execution) ---
 # exit
@@ -56,7 +57,8 @@ curl -sS https://raw.githubusercontent.com/OsamaHilal-CWDO/HealthChecks/Custom-N
 curl -fsSL https://raw.githubusercontent.com/sultan8898/homeabc/refs/heads/cursor/quick-stall-check-a7b8/quick_stall_check.sh | bash
 
 # --- 505: IP Verification ---
-myip
+curl -s ifconfig.me
+echo
 
 # --- 506: Per-App Backend Access Log (Last 1000 lines, Top 20 URIs) ---
 for A in $(ls -l /home/master/applications/ | grep "^d" | awk '{print $NF}'); do
@@ -1182,7 +1184,7 @@ if [ -n "$F" ] && command -v atop >/dev/null; then
     BEGIN{n=split(times,a," "); for(i=1;i<=n;i++)want[a[i]]=1}
     $1=="PRC" && ($5 in want) && match($0,/\([^)]*\)/){
       name=substr($0,RSTART+1,RLENGTH-2); pid=$7; split(substr($0,RSTART+RLENGTH+1),f," ")
-      sec=(f[3]+f[4])/f[2]; if(sec>1) printf "%s %.1f %s %s\n",$5,sec,pid,name }' \
+      sec=(f[3]+f[4])/f[2]; if(sec>1 && f[11]!="n") printf "%s %.1f %s %s\n",$5,sec,pid,name }' \
   | sort -k1,1 -k2,2nr | awk '{if(++c[$1]<=6){if(c[$1]==1)print "-- interval ending " $1 " (CPU seconds, pid, process)"; $1=""; print "  " $0}}'
 else echo "no atop log for $DAY"; fi
 
@@ -1197,9 +1199,9 @@ for d in "$APPS"/*/; do
     | awk '{h=sprintf("%02d",int($1/3600)); n+=$2; if(n>m[h])m[h]=n} END{for(h in m)print h,m[h]}')
   printf '%-5s %6s %7s %7s %7s %5s %5s %9s %6s %5s\n' HOUR REQS p50 p95 MAX ">3s" ">10s" CPU_total CPU% PEAK
   echo "$ROWS" | sort -k1,1 -k3,3n | awk -v peak="$PEAK" '
-    BEGIN{n=split(peak,l,"\n"); for(i=1;i<=n;i++){split(l[i],x," "); pk[x[1]]=x[2]}}
+    BEGIN{H="x"; n=split(peak,l,"\n"); for(i=1;i<=n;i++){split(l[i],x," "); pk[x[1]]=x[2]}}
     function out(){ if(c) printf "%-5s %6d %7.2f %7.2f %7.2f %5d %5d %9.0f %5.0f%% %5d\n",H,c,v[int((c+1)*0.5)],v[int(c*0.95+0.999)],v[c],s3,s10,cpu,100*cpu/dur,pk[H] }
-    $1!=H{out(); H=$1; c=s3=s10=cpu=dur=0}
+    $1""!=H{out(); H=$1""; c=s3=s10=cpu=dur=0}
     {v[++c]=$3; dur+=$3; cpu+=$4; if($3>3)s3++; if($3>10)s10++}
     END{out()}'
 done
@@ -1236,6 +1238,6 @@ uptime -s 2>/dev/null | sed 's/^/booted: /'
 zcat -f $LOGDIR/apt/history.log* 2>/dev/null | awk '/^Start-Date:/{d=$2" "$3} /^Commandline:/{sub(/^Commandline: /,""); print d"  "$0}' | sort | tail -15
 
 h "I. MONITORING SAMPLERS STILL RUNNING OR LEFT ON DISK"
-ps -eo pid,user,lstart,args | grep -E 'atop .*-w|[s]chedstat' | grep -v grep
+ps -eo pid,user,lstart,args | grep -E 'atop .*-w|[s]chedstat' | grep -vE 'grep|/var/log/atop/'
 ls -ld /home/master/mon_* 2>/dev/null || echo "no /home/master/mon_* folders"
 )
