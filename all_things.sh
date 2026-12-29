@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Optional: SKIP_DISK=1  skip app disk breakdown (518) and df/inodes/mounts (531)
+#   curl -s URL | SKIP_DISK=1 bash
 
 # --- 497: APM Traffic for All Applications (Past 1 Hour) ---
 for A in $(ls -l /home/master/applications/ | grep "^d" | awk '{print $NF}'); do
@@ -184,7 +186,11 @@ for A in $(ls /home/master/applications/ 2>/dev/null); do
 done
 
 # --- 518: Application Disk Usage Breakdown Script ---
-curl -fsSL 'https://raw.githubusercontent.com/sultan8898/homeabc/cursor/app-disk-breakdown-c2aa/list_all_apps.py' | python3 - --breakdown --depth 3 --top 20
+if [ "${SKIP_DISK:-0}" = "1" ]; then
+  echo "SKIP_DISK=1: skipping application disk usage breakdown"
+else
+  curl -fsSL 'https://raw.githubusercontent.com/sultan8898/homeabc/cursor/app-disk-breakdown-c2aa/list_all_apps.py' | python3 - --breakdown --depth 3 --top 20
+fi
 
 # --- 519, 520 & 521: Out of Memory (OOM) Inspections ---
 dmesg -T | grep -i "Out of memory"
@@ -243,14 +249,18 @@ for d in /home/master/applications/*/; do
 done
 
 # --- 531: Disk, Inodes, Mount Health ---
-echo -e "\n=========================================================="
-echo " Disk space / inodes / mounts"
-echo "=========================================================="
-df -hT 2>/dev/null | grep -vE 'tmpfs|devtmpfs|overlay|squashfs'
-echo
-df -i 2>/dev/null | awk 'NR==1 || $5+0 > 70 {print}'
-echo
-mount | grep -E 'ro,|,ro' | grep -vE 'tmpfs|proc|sysfs|cgroup|overlay' || echo "No unexpected read-only mounts"
+if [ "${SKIP_DISK:-0}" = "1" ]; then
+  echo "SKIP_DISK=1: skipping disk / inodes / mounts"
+else
+  echo -e "\n=========================================================="
+  echo " Disk space / inodes / mounts"
+  echo "=========================================================="
+  df -hT 2>/dev/null | grep -vE 'tmpfs|devtmpfs|overlay|squashfs'
+  echo
+  df -i 2>/dev/null | awk 'NR==1 || $5+0 > 70 {print}'
+  echo
+  mount | grep -E 'ro,|,ro' | grep -vE 'tmpfs|proc|sysfs|cgroup|overlay' || echo "No unexpected read-only mounts"
+fi
 
 # --- 532: Critical Services Status ---
 echo -e "\n=========================================================="
